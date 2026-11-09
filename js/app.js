@@ -378,6 +378,9 @@ function render() {
   if (!S.user) return;
   const v = $('#view');
   if (!Object.values(S.loaded).every(Boolean)) { v.innerHTML = '<div class="empty">載入中…</div>'; return; }
+  // 第一次登入：先填目前資料
+  if (S.obStep || (!S.cat.setupDone && !S.obSkipped)) { renderOnboarding(); return; }
+  $('#tabs').classList.remove('hidden');
   const fn = { home: renderHome, log: renderLog, stock: renderStock, summary: renderSummary, more: renderMore }[S.tab];
   v.innerHTML = fn();
   hydratePhotos(v);
@@ -407,6 +410,7 @@ function handleAct(el) {
     batch: () => openBatchEdit(S.batches.find((b) => b.id === id)),
     toggleEmpty: () => { S.showEmptyProducts = !S.showEmptyProducts; render(); },
     catProfile: openCatForm,
+    redoSetup: () => { S.obStep = 1; S.obRendered = 0; render(); },
     settings: openSettingsForm,
     backup: doBackup,
     restore: pickRestore,
@@ -432,6 +436,178 @@ for (const sel of ['#view', '#sheet']) {
     const el = e.target.closest('[data-act]');
     if (el && $(sel).contains(el)) handleAct(el);
   });
+}
+
+// ====================================================================
+// 第一次登入：填寫目前資料（4 步）
+// ====================================================================
+const OB_TITLES = ['', '香香的基本檔案', '目前體重', '疫苗與濾芯', '家裡的罐頭和飼料'];
+let obPicker = null, obBcs = 0, obGetSex = null, obGetNeut = null;
+
+function renderOnboarding() {
+  if (!S.obStep) S.obStep = 1;
+  const step = S.obStep;
+  $('#tabs').classList.add('hidden');
+  // 1～3 步正在填表時，不要因為資料更新而重畫（會清掉輸入中的內容）
+  if (S.obRendered === step && step < 4) return;
+  S.obRendered = step;
+  const v = $('#view');
+  const c = S.cat;
+  const t = L.todayStr();
+  const dots = [1, 2, 3, 4].map((n) => `<span class="ob-dot ${n === step ? 'on' : n < step ? 'done' : ''}"></span>`).join('');
+  let body = '';
+  if (step === 1) {
+    obPicker = photoPicker(c.photo ? [c.photo] : [], 1);
+    body = `
+      <p class="muted">先認識一下香香，之後都可以在「更多 → 香香的檔案」修改。</p>
+      <div class="field"><div class="lbl">大頭照</div>${obPicker.html}</div>
+      <div class="field"><label>名字</label><input type="text" id="oName" value="${esc(c.name || '香香')}"></div>
+      <div class="two">
+        <div class="field"><label>生日</label><input type="date" id="oBirth" value="${esc(c.birth || '')}"></div>
+        <div class="field"><label>品種</label><input type="text" id="oBreed" value="${esc(c.breed || '')}" placeholder="例如：蘇格蘭折耳貓"></div>
+      </div>
+      <div class="field"><div class="lbl">性別</div>${seg('osex', [['female', '母'], ['male', '公']], c.sex || '')}</div>
+      <div class="field"><div class="lbl">結紮</div>${seg('oneut', [['yes', '已結紮'], ['no', '未結紮']], c.neutered === true ? 'yes' : c.neutered === false ? 'no' : '')}
+        <div class="hint">會用來估算飼料每天的建議量。</div></div>
+      <div class="field"><label>晶片號碼</label><input type="text" id="oChip" inputmode="numeric" value="${esc(c.chip || '')}" placeholder="可以不填"></div>
+      <div class="field"><label>過敏或慢性病</label><textarea id="oCond" placeholder="沒有就留空">${esc(c.conditions || '')}</textarea></div>
+      <div class="two">
+        <div class="field"><label>常去的獸醫院</label><input type="text" id="oVet" value="${esc(c.vet || '')}"></div>
+        <div class="field"><label>上一回獸醫診</label><input type="month" id="oLastVet" value="${esc(c.lastVet || '')}"></div>
+      </div>`;
+  } else if (step === 2) {
+    const lastW = L.sortedByTime(S.records.filter((r) => r.type === 'weight' && r.data.kg > 0)).pop();
+    obBcs = 0;
+    body = `
+      <p class="muted">記下現在的體重，首頁的體重趨勢和飼料的到期預估就會開始運作。</p>
+      <div class="field"><label>目前體重</label><div class="unit-in"><input type="number" inputmode="decimal" step="0.01" id="oKg" placeholder="${lastW ? lastW.data.kg : '例如 4.2'}"><span class="u">公斤</span></div>
+        ${lastW ? `<div class="hint">上次記錄：${lastW.data.kg} 公斤（${fmtDate(lastW.date, false)}），不用重記可以直接下一步。</div>` : ''}</div>
+      <div class="field"><div class="lbl">體態評分（可以不填）</div>
+        <div class="bcs">${[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => `<button type="button" data-b="${n}" class="${n === 5 ? 'ideal' : ''}">${n}</button>`).join('')}</div>
+        <div class="bcs-scale"><span>瘦</span><span>理想 5</span><span>胖</span></div>
+        <div class="bcs-desc" id="oBcsDesc">點選分數會顯示說明；不確定可以不填。</div>
+        <details class="guide"><summary>怎麼評分？</summary><ul>
+          <li>摸肋骨：輕輕摸胸口兩側，理想是摸得到、上面有一層薄薄的脂肪</li>
+          <li>從上面看：肋骨後面應該看得到腰線</li>
+          <li>從側面看：肚子應該微微往上收，不會下垂</li>
+          <li>不確定的話，看診時請獸醫幫忙評分最準</li>
+        </ul></details>
+      </div>`;
+  } else if (step === 3) {
+    const s = cfg();
+    body = `
+      <p class="muted">填了之後，快到期時「紀錄今天」就會提醒你。不記得可以先略過。</p>
+      <h3>上次打的疫苗</h3>
+      <div id="oVacs">${vacRow(0)}</div>
+      <button type="button" class="btn ghost small" id="oAddVac">＋ 再加一種疫苗</button>
+      <h3>飲水機濾芯</h3>
+      <div class="two">
+        <div class="field"><label>上次更換日</label><input type="date" id="oFilter"></div>
+        <div class="field"><label>下次更換日</label><input type="date" id="oFilterNext"></div>
+      </div>
+      <div class="hint" style="margin-top:-8px">預設${s.filterDays > 0 ? ` ${s.filterDays} 天後` : '更換後 1 個月'}，可以自己改。</div>`;
+  } else {
+    const list = [...S.products].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+    body = `
+      <p class="muted">把家裡現有的罐頭和飼料加進來，吃的時候會自動扣庫存，快過期也會提醒。可以一次加很多種，也可以之後再到「食物庫存」補。</p>
+      <div class="row" style="margin:6px 0 16px">
+        <button class="btn primary grow" data-act="addAI">📷 拍照新增</button>
+        <button class="btn" data-act="addManual">手動新增</button>
+      </div>
+      ${list.length ? `<div class="card" style="padding:4px 14px">${list.map((p) => {
+        const bs = S.batches.filter((b) => b.productId === p.id);
+        const qty = p.kind === 'can' ? L.fmtQty(bs.reduce((a, b) => a + L.canQtyHalves(b), 0) / 2, 'can') : `${bs.length} 包`;
+        return `<div class="item" data-act="product" data-id="${p.id}"><div class="ic">${ICON(p.kind === 'can' ? 'can' : 'bag')}</div><div class="tx"><b>${esc(p.name)}</b><div class="small muted">${p.kind === 'can' ? '罐頭' : '飼料'} · ${qty || '0'}</div></div></div>`;
+      }).join('')}</div>` : '<div class="empty">還沒有加任何罐頭或飼料</div>'}`;
+  }
+  v.innerHTML = `
+    <div class="ob">
+      <div class="ob-head">
+        <div class="ob-dots">${dots}</div>
+        <span class="small muted">第 ${step} / 4 步</span>
+      </div>
+      <h1>${OB_TITLES[step]}</h1>
+      ${body}
+      <div class="ob-foot">
+        ${step > 1 ? '<button class="btn" id="obBack">上一步</button>' : '<button class="btn ghost" id="obSkip">稍後再填</button>'}
+        <button class="btn primary grow" id="obNext">${step === 4 ? '完成，開始使用' : step === 3 ? '儲存，下一步' : '下一步'}</button>
+      </div>
+    </div>`;
+  hydratePhotos(v);
+  if (step === 1) { obPicker.mount(v); obGetSex = bindSeg(v, 'osex'); obGetNeut = bindSeg(v, 'oneut'); }
+  if (step === 2) {
+    v.querySelectorAll('.bcs button').forEach((b) => b.onclick = () => {
+      const n = +b.dataset.b; obBcs = obBcs === n ? 0 : n;
+      v.querySelectorAll('.bcs button').forEach((x) => x.classList.toggle('on', +x.dataset.b === obBcs));
+      $('#oBcsDesc', v).textContent = obBcs ? `${obBcs} 分：${L.BCS_DESC[obBcs]}` : '點選分數會顯示說明；不確定可以不填。';
+    });
+  }
+  if (step === 3) {
+    let n = 1;
+    const bindVac = (row) => {
+      let touched = false;
+      const d = row.querySelector('.vDate'), nx = row.querySelector('.vNext');
+      nx.oninput = () => (touched = true);
+      d.onchange = () => { if (!touched && d.value) nx.value = L.suggestNextDate('vaccine', d.value); };
+    };
+    v.querySelectorAll('.vac-row').forEach(bindVac);
+    $('#oAddVac', v).onclick = () => { $('#oVacs', v).insertAdjacentHTML('beforeend', vacRow(n++)); bindVac($('#oVacs', v).lastElementChild); };
+    let ft = false;
+    $('#oFilterNext', v).oninput = () => (ft = true);
+    $('#oFilter', v).onchange = () => { const f = $('#oFilter', v).value; if (!ft && f) $('#oFilterNext', v).value = L.filterNextDate(f, cfg()); };
+  }
+  if ($('#obSkip', v)) $('#obSkip', v).onclick = () => { S.obSkipped = true; S.obStep = 0; S.obRendered = 0; render(); toast('之後可以在「更多 → 重新填寫目前資料」補填'); };
+  if ($('#obBack', v)) $('#obBack', v).onclick = () => { S.obStep = step - 1; render(); window.scrollTo(0, 0); };
+  $('#obNext', v).onclick = () => { if (obSave(step, v) === false) return; if (step === 4) { finishOnboarding(); return; } S.obStep = step + 1; render(); window.scrollTo(0, 0); };
+}
+
+function vacRow(i) {
+  return `<div class="vac-row card" style="padding:12px 14px 2px">
+    <div class="field"><label>疫苗名稱</label><input type="text" class="vName" placeholder="例如：三合一、狂犬病"></div>
+    <div class="two">
+      <div class="field"><label>施打日</label><input type="date" class="vDate"></div>
+      <div class="field"><label>下次施打日</label><input type="date" class="vNext"></div>
+    </div></div>`;
+}
+
+function obSave(step, v) {
+  const t = L.todayStr();
+  if (step === 1) {
+    const old = S.cat.photo;
+    const photo = obPicker.ids()[0] || '';
+    const n = obGetNeut();
+    put('meta', 'cat', {
+      ...S.cat,
+      name: val(v, '#oName') || '香香', birth: $('#oBirth', v).value || '', breed: val(v, '#oBreed'),
+      sex: obGetSex() || '', neutered: n === 'yes' ? true : n === 'no' ? false : null,
+      chip: val(v, '#oChip'), conditions: val(v, '#oCond'), vet: val(v, '#oVet'), lastVet: $('#oLastVet', v).value || '', photo,
+    });
+    if (old && old !== photo) del('photos', old);
+  }
+  if (step === 2) {
+    const kg = num(val(v, '#oKg'));
+    if (kg != null && (kg <= 0 || kg > 30)) { toast('體重看起來不太對，請再確認'); return false; }
+    if (kg) put('records', newId(), { type: 'weight', date: t, time: nowTime(), ts: Date.now(), data: obBcs ? { kg, bcs: obBcs } : { kg }, photos: [] });
+  }
+  if (step === 3) {
+    v.querySelectorAll('.vac-row').forEach((row) => {
+      const name = row.querySelector('.vName').value.trim();
+      const date = row.querySelector('.vDate').value;
+      const next = row.querySelector('.vNext').value;
+      if (!name && !date) return;
+      put('records', newId(), { type: 'prevent', date: date || t, time: '', ts: Date.now(), data: { kind: 'vaccine', name, nextDate: next || (date ? L.suggestNextDate('vaccine', date) : ''), note: '' }, photos: [] });
+    });
+    const f = $('#oFilter', v).value;
+    if (f) put('records', newId(), { type: 'chore', date: f, time: '', ts: Date.now(), data: { task: 'filter', nextDate: $('#oFilterNext', v).value || L.filterNextDate(f, cfg()) } });
+  }
+}
+
+function finishOnboarding() {
+  put('meta', 'cat', { ...S.cat, setupDone: true });
+  S.cat.setupDone = true;
+  S.obStep = 0; S.obRendered = 0;
+  goTab('home');
+  toast('設定完成，開始記錄吧！', 3000);
 }
 
 // ====================================================================
@@ -1332,6 +1508,7 @@ function renderMore() {
   <div class="page-title"><h1>更多</h1></div>
   <div class="card" style="padding:4px 16px">
     <div class="menu-item" data-act="catProfile"><div class="ic">${ICON('cat')}</div><div class="grow"><b>${esc(catName())}的檔案</b><span class="small muted">名字、照片、生日、結紮、晶片…</span></div><span class="muted">›</span></div>
+    <div class="menu-item" data-act="redoSetup"><div class="ic">${ICON('note')}</div><div class="grow"><b>重新填寫目前資料</b><span class="small muted">再走一次第一次登入的設定步驟</span></div><span class="muted">›</span></div>
     <div class="menu-item" data-act="settings"><div class="ic">${ICON('gear')}</div><div class="grow"><b>設定</b><span class="small muted">Gemini 金鑰、開封期限、濾芯週期</span></div><span class="muted">›</span></div>
   </div>
   <div class="card" style="padding:4px 16px">
