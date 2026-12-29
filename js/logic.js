@@ -117,6 +117,7 @@ export function deductCan(batches, amount, date) {
   for (const b of work) {
     if (need <= 0) break;
     let took = 0;
+    const oldOpenedAt = b.half ? b.halfOpenedAt || '' : ''; // 原本那半罐的開封日，刪除紀錄時要還原
     // 先吃開過的半罐
     if (b.half && need > 0) { b.half = false; b.halfOpenedAt = ''; need--; took++; }
     // 再開新罐
@@ -126,7 +127,7 @@ export function deductCan(batches, amount, date) {
     }
     if (took) {
       patches[b.id] = { count: b.count, half: b.half, halfOpenedAt: b.halfOpenedAt || '' };
-      deductions.push({ batchId: b.id, halves: took });
+      deductions.push({ batchId: b.id, halves: took, ...(oldOpenedAt ? { halfOpenedAt: oldOpenedAt } : {}) });
     }
   }
   return { patches, deductions, short: need };
@@ -151,7 +152,7 @@ export function deductDry(batches, grams, date) {
 }
 
 /** 刪除飲食紀錄時把庫存加回去（開封日不動，除非是這筆紀錄造成的開封且整包還原） */
-export function restoreDeductions(batchesById, deductions) {
+export function restoreDeductions(batchesById, deductions, recDate = '') {
   const patches = {};
   for (const d of deductions || []) {
     const b = batchesById[d.batchId];
@@ -162,7 +163,7 @@ export function restoreDeductions(batchesById, deductions) {
       patches[b.id] = {
         count: Math.floor(total / 2),
         half,
-        halfOpenedAt: half ? (b.halfOpenedAt || '') : '',
+        halfOpenedAt: half ? (d.halfOpenedAt || b.halfOpenedAt || recDate) : '',
       };
     } else if (d.grams != null) {
       const g = round1((b.grams || 0) + d.grams);

@@ -590,12 +590,14 @@ function obSave(step, v) {
     if (kg) put('records', newId(), { type: 'weight', date: t, time: nowTime(), ts: Date.now(), data: obBcs ? { kg, bcs: obBcs } : { kg }, photos: [] });
   }
   if (step === 3) {
+    const noDate = $$('.vac-row', v).find((row) => row.querySelector('.vName').value.trim() && !row.querySelector('.vDate').value);
+    if (noDate) { toast(`請填「${noDate.querySelector('.vName').value.trim()}」的施打日；不記得的話先清空名稱，之後再補`, 4000); return false; }
     v.querySelectorAll('.vac-row').forEach((row) => {
       const name = row.querySelector('.vName').value.trim();
       const date = row.querySelector('.vDate').value;
       const next = row.querySelector('.vNext').value;
-      if (!name && !date) return;
-      put('records', newId(), { type: 'prevent', date: date || t, time: '', ts: Date.now(), data: { kind: 'vaccine', name, nextDate: next || (date ? L.suggestNextDate('vaccine', date) : ''), note: '' }, photos: [] });
+      if (!date) return;
+      put('records', newId(), { type: 'prevent', date, time: '', ts: Date.now(), data: { kind: 'vaccine', name, nextDate: next || L.suggestNextDate('vaccine', date), note: '' }, photos: [] });
     });
     const f = $('#oFilter', v).value;
     if (f) put('records', newId(), { type: 'chore', date: f, time: '', ts: Date.now(), data: { task: 'filter', nextDate: $('#oFilterNext', v).value || L.filterNextDate(f, cfg()) } });
@@ -926,9 +928,11 @@ function openRecordForm(type, rec = null) {
 
   if (type === 'litter') {
     const parts = d.parts || ['尿', '便'];
+    // 清貓砂快速紀錄的「超小／稀」不在一般選項裡，編輯時要補上才不會遺失
+    const stools = d.stool && !STOOL.includes(d.stool) ? [...STOOL, d.stool] : STOOL;
     body = `<div class="field"><div class="lbl">有什麼</div>${chips('parts', ['尿', '便'], parts)}</div>
       <div class="field"><div class="lbl">尿塊大小</div>${chips('clump', CLUMP, d.clump ? [d.clump] : [])}</div>
-      <div class="field"><div class="lbl">便便狀態</div>${chips('stool', STOOL, d.stool ? [d.stool] : [])}</div>
+      <div class="field"><div class="lbl">便便狀態</div>${chips('stool', stools, d.stool ? [d.stool] : [])}</div>
       ${dateTime}${note}`;
     let gp, gc, gs;
     mount = (el) => { gp = bindChips(el, 'parts'); gc = bindChips(el, 'clump', true); gs = bindChips(el, 'stool', true); };
@@ -1042,7 +1046,7 @@ async function deleteRecord(rec) {
   if (!(await confirmDialog('確定要刪除這筆紀錄嗎？', { ok: '刪除', danger: true }))) return;
   if (rec.type === 'food' && rec.data.deductions?.length) {
     const byId = Object.fromEntries(S.batches.map((b) => [b.id, b]));
-    const pts = L.restoreDeductions(byId, rec.data.deductions);
+    const pts = L.restoreDeductions(byId, rec.data.deductions, rec.date);
     for (const [bid, pt] of Object.entries(pts)) patch('batches', bid, pt);
   }
   for (const pid of rec.photos || []) del('photos', pid);
@@ -1548,6 +1552,7 @@ function openCatForm() {
         const photo = picker.ids()[0] || '';
         const n = gn();
         put('meta', 'cat', {
+          ...S.cat, // 保留表單以外的欄位（例如 setupDone）
           name: val(el, '#cName') || '香香', birth: $('#cBirth', el).value || '', breed: val(el, '#cBreed'),
           sex: gs() || '', neutered: n === 'yes' ? true : n === 'no' ? false : null,
           chip: val(el, '#cChip'), conditions: val(el, '#cCond'), vet: val(el, '#cVet'), photo,
@@ -1668,14 +1673,16 @@ async function restoreAll(data, files) {
     if (m) { const u = bytesToDataUrl(f.data); photoCache.set(m[1], u); sets.push(['set', 'photos', m[1], { data: u, createdAt: Date.now() }]); }
   }
   const keep = new Set(sets.map((o) => o[1] + '/' + o[2]));
-  const ops = [];
+  const dels = [];
   for (const c of ['records', 'products', 'batches', 'photos']) {
     const snap = await getDocs(cref(c));
-    snap.forEach((d) => { if (!keep.has(c + '/' + d.id)) ops.push(['del', c, d.id]); });
+    snap.forEach((d) => { if (!keep.has(c + '/' + d.id)) dels.push(['del', c, d.id]); });
   }
-  ops.push(...sets);
+  // 先寫入備份、最後才刪除多餘的：中途斷線也不會少資料，重做一次即可
+  const ops = [...sets];
   ops.push(['set', 'meta', 'cat', data.cat || {}]);
   ops.push(['set', 'meta', 'settings', { ...(data.settings || {}), geminiKey: S.settings.geminiKey || '' }]);
+  ops.push(...dels);
   // 照片文件較大，每批少放一點
   let batch = writeBatch(db), n = 0, size = 0;
   for (const op of ops) {

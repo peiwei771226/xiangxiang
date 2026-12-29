@@ -1,5 +1,5 @@
 // 讓 App 沒網路也打得開。更新程式後，把 VERSION 改一下就會換新版。
-const VERSION = 'v1.8.0';
+const VERSION = 'v1.8.1';
 const CACHE = 'xiangxiang-' + VERSION;
 const SHELL = [
   './', 'index.html', 'css/styles.css', 'js/app.js', 'js/logic.js', 'js/zip.js', 'js/firebase-config.js',
