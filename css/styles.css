@@ -314,3 +314,18 @@ details.guide ul { margin: 6px 0 0; padding-left: 18px; }
 .ob-foot .btn { padding: 13px 18px; }
 .two > * { min-width: 0; }
 input[type=date], input[type=month], input[type=time] { min-width: 0; max-width: 100%; }
+
+/* ===== 開封的罐頭 ===== */
+.open-can { padding: 14px 16px; }
+.open-can-head { display: flex; align-items: center; gap: 12px; }
+.open-can-head .ic { color: var(--gold); display: flex; }
+.open-can-head .ic svg { width: 28px; height: 28px; }
+.open-line { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 10px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line-soft); }
+.lv-expired { color: var(--danger); font-weight: 600; }
+.lv-today { color: var(--warn); font-weight: 600; }
+.lv-soon { color: var(--info); }
+.can-acts { display: flex; gap: 8px; margin-top: 10px; }
+.can-acts .btn { flex: 1; min-height: 44px; }
+.toast:has(.toast-act) { display: flex; align-items: center; gap: 6px; padding: 4px 6px 4px 18px; width: max-content; }
+.toast-act { border: none; background: none; color: var(--gold); font: inherit; font-weight: 700; min-height: 44px; padding: 0 14px; cursor: pointer; }
+.can-acts .btn:focus-visible, .toast-act:focus-visible, .seg button:focus-visible { outline: 3px solid var(--gold); outline-offset: 2px; }

@@ -79,9 +79,28 @@ const byExpiry = (a, b) => {
   return (a.createdAt || 0) - (b.createdAt || 0);
 };
 
-export function canQtyHalves(b) { return (b.count || 0) * 2 + (b.half ? 1 : 0); }
+// 罐頭以 1/12 罐為單位，1/2、1/3、1/4 都能整除
+export const CAN_UNITS = 12;
+export const CAN_AMOUNTS = { whole: 12, half: 6, third: 4, quarter: 3 };
+/** 份量 → 單位；可傳名稱或直接傳單位數 */
+export function amountUnits(a) { return typeof a === 'number' && a > 0 ? a : CAN_AMOUNTS[a] || CAN_UNITS; }
+/** 開封那罐還剩多少單位（舊資料只有 half，當半罐） */
+export function openUnits(b) {
+  if (!b.half) return 0;
+  const u = Number(b.openU);
+  return u > 0 && u <= CAN_UNITS ? u : 6;
+}
+export function canUnits(b) { return (b.count || 0) * CAN_UNITS + openUnits(b); }
+export function unitsText(u) {
+  return { 12: '整罐', 9: '3/4 罐', 8: '2/3 罐', 6: '半罐', 4: '1/3 罐', 3: '1/4 罐' }[u] || `約 ${(u / CAN_UNITS).toFixed(1)} 罐`;
+}
+/** 飲食紀錄吃了幾單位（舊紀錄只有 amount） */
+export function foodUnits(d) { return amountUnits(d.units || d.amount); }
+/** 沒吃完時熱量打折 */
+export const ATE = { all: { label: '吃完', k: 1 }, some: { label: '剩一些', k: 0.5 }, little: { label: '幾乎沒吃', k: 0 } };
+
 export function batchHasStock(b, kind) {
-  return kind === 'can' ? canQtyHalves(b) > 0 : (b.grams || 0) > 0;
+  return kind === 'can' ? canUnits(b) > 0 : (b.grams || 0) > 0;
 }
 
 /** 扣庫存順序：已開封的先，再來最早到期 */
@@ -95,10 +114,25 @@ export function orderBatches(batches, kind) {
   });
 }
 
-/** 罐頭：半罐那一份的期限 */
+/** 罐頭：開封那罐的期限（日期） */
 export function canHalfDeadline(b, s = DEFAULTS) {
   if (!b.half) return '';
   return minDate(b.expiry, b.halfOpenedAt ? addDays(b.halfOpenedAt, s.canOpenDays) : '');
+}
+/** 開封那罐的狀態。now: { date, time }；level: 'expired' | 'today' | 'soon' | 'ok' */
+export function openCanStatus(b, s = DEFAULTS, now = { date: todayStr(), time: '' }) {
+  if (!b.half) return null;
+  const date = canHalfDeadline(b, s);
+  if (!date) return { level: 'ok', date: '', time: '', text: '沒有開封日，請補上' };
+  // 期限若是由開封日算出來的，才精準到時間；包裝到期日則到當天結束
+  const time = b.halfOpenedAt && addDays(b.halfOpenedAt, s.canOpenDays) === date ? b.halfOpenedTime || '' : '';
+  const d = diffDays(now.date, date);
+  const md = `${Number(date.slice(5, 7))}/${Number(date.slice(8))}`;
+  const t = time ? ` ${time}` : '';
+  if (d < 0 || (d === 0 && time && now.time && now.time >= time)) return { level: 'expired', date, time, text: `已經超過期限（${md}${t}）` };
+  if (d === 0) return { level: 'today', date, time, text: `今天${t ? `${t} 前` : ''}要吃完` };
+  if (d === 1) return { level: 'soon', date, time, text: `明天${t ? `${t} 前` : ''}要吃完` };
+  return { level: 'ok', date, time, text: `${md}${t ? `${t} 前` : ''}要吃完` };
 }
 /** 飼料：包裝期限與開封期限取早的 */
 export function dryDeadline(b, s = DEFAULTS) {
@@ -107,30 +141,40 @@ export function dryDeadline(b, s = DEFAULTS) {
 
 // ---------- 扣庫存 ----------
 /**
- * 罐頭扣庫存。amount: 'whole' | 'half'
- * 回傳 { patches: {batchId: 變更}, deductions: [{batchId, halves}], short: 不足的半罐數 }
+ * 罐頭扣庫存。amount: 'whole' | 'half' | 'third' | 'quarter' 或單位數（1/12 罐）
+ * 回傳 { patches, deductions: [{batchId, units, …原本開封狀態}], opened: 新開幾罐, short: 不足的單位數 }
  */
-export function deductCan(batches, amount, date) {
-  let need = amount === 'half' ? 1 : 2; // 以半罐為單位
+export function deductCan(batches, amount, date, time = '') {
+  let need = amountUnits(amount), opened = 0;
   const work = orderBatches(batches.map((b) => ({ ...b })), 'can');
   const patches = {}, deductions = [];
   for (const b of work) {
     if (need <= 0) break;
-    let took = 0;
-    const oldOpenedAt = b.half ? b.halfOpenedAt || '' : ''; // 原本那半罐的開封日，刪除紀錄時要還原
-    // 先吃開過的半罐
-    if (b.half && need > 0) { b.half = false; b.halfOpenedAt = ''; need--; took++; }
-    // 再開新罐
-    while (need > 0 && b.count > 0) {
-      if (need >= 2) { b.count--; need -= 2; took += 2; }
-      else { b.count--; b.half = true; b.halfOpenedAt = date; need -= 1; took += 1; }
+    const prevU = openUnits(b);
+    const prev = prevU ? { prevU, openedAt: b.halfOpenedAt || '', openedTime: b.halfOpenedTime || '' } : {}; // 刪除紀錄時要還原
+    let left = prevU, count = b.count || 0, at = b.halfOpenedAt || '', tm = b.halfOpenedTime || '', took = 0;
+    // 先吃開過的，再開新罐
+    while (need > 0 && (left > 0 || count > 0)) {
+      if (left === 0) { count--; opened++; left = CAN_UNITS; at = date; tm = time; }
+      const take = Math.min(need, left);
+      left -= take; need -= take; took += take;
     }
-    if (took) {
-      patches[b.id] = { count: b.count, half: b.half, halfOpenedAt: b.halfOpenedAt || '' };
-      deductions.push({ batchId: b.id, halves: took, ...(oldOpenedAt ? { halfOpenedAt: oldOpenedAt } : {}) });
-    }
+    patches[b.id] = { count, ...openFields(left, at, tm) };
+    deductions.push({ batchId: b.id, units: took, ...prev });
   }
-  return { patches, deductions, short: need };
+  return { patches, deductions, opened, short: need };
+}
+function openFields(u, at, tm) {
+  return u > 0 ? { half: true, openU: u, halfOpenedAt: at || '', halfOpenedTime: tm || '' } : { half: false, openU: 0, halfOpenedAt: '', halfOpenedTime: '' };
+}
+/** 開一罐但還沒吃 */
+export function openCan(b, date, time = '') {
+  if (b.half || !(b.count > 0)) return null;
+  return { count: b.count - 1, ...openFields(CAN_UNITS, date, time) };
+}
+/** 取消開罐：還沒吃過才能放回去 */
+export function undoOpenCan(b) {
+  return openUnits(b) === CAN_UNITS ? { count: (b.count || 0) + 1, ...openFields(0) } : null;
 }
 
 /** 飼料扣庫存（公克） */
@@ -152,19 +196,18 @@ export function deductDry(batches, grams, date) {
 }
 
 /** 刪除飲食紀錄時把庫存加回去（開封日不動，除非是這筆紀錄造成的開封且整包還原） */
-export function restoreDeductions(batchesById, deductions, recDate = '') {
+export function restoreDeductions(batchesById, deductions, recDate = '', recTime = '') {
   const patches = {};
   for (const d of deductions || []) {
     const b = batchesById[d.batchId];
     if (!b) continue;
-    if (d.halves != null) {
-      const total = canQtyHalves(b) + d.halves;
-      const half = total % 2 === 1;
-      patches[b.id] = {
-        count: Math.floor(total / 2),
-        half,
-        halfOpenedAt: half ? (d.halfOpenedAt || b.halfOpenedAt || recDate) : '',
-      };
+    if (d.units != null || d.halves != null) { // halves：舊紀錄以半罐為單位
+      const total = canUnits(b) + (d.units ?? d.halves * 6);
+      let count = Math.floor(total / CAN_UNITS), left = total % CAN_UNITS;
+      if (left === 0 && d.prevU === CAN_UNITS && count > 0) { count--; left = CAN_UNITS; } // 原本就是開了還沒吃的整罐
+      const oldAt = d.openedAt || d.halfOpenedAt;
+      const [at, tm] = oldAt ? [oldAt, d.openedTime] : b.halfOpenedAt ? [b.halfOpenedAt, b.halfOpenedTime] : [recDate, recTime];
+      patches[b.id] = { count, ...openFields(left, at, tm) };
     } else if (d.grams != null) {
       const g = round1((b.grams || 0) + d.grams);
       const p = { grams: g };
@@ -200,7 +243,7 @@ export function canRates(records, products, today, s = DEFAULTS) {
   const per = {};
   let total = 0;
   for (const r of inWin) {
-    const q = r.data.amount === 'half' ? 0.5 : 1;
+    const q = foodUnits(r.data) / CAN_UNITS;
     per[r.data.productId] = (per[r.data.productId] || 0) + q;
     total += q;
   }
@@ -262,18 +305,14 @@ export function projectBatches({ products, batches, records, weightKg, neutered,
     for (const b of mine) {
       const res = { batchId: b.id, productId: p.id, kind: p.kind, waste: 0, status: 'ok', unit: p.kind === 'can' ? '罐' : '公克' };
       if (p.kind === 'can') {
-        let waste = 0, worstDeadline = b.expiry || '';
-        if (b.half) {
-          const dl = canHalfDeadline(b, s);
-          const start = cum; cum += 0.5;
-          waste += wasteBetween(start, cum, rate, today, dl);
-          if (!(b.count > 0)) worstDeadline = dl; // 只剩半罐時才用半罐的期限
-        }
+        // 這裡只看還沒開的罐頭；開封那罐另外由 openCanStatus 提醒
+        let waste = 0;
+        cum += openUnits(b) / CAN_UNITS;
         if (b.count > 0) {
           const start = cum; cum += b.count;
           waste += wasteBetween(start, cum, rate, today, b.expiry);
         }
-        res.deadline = worstDeadline;
+        res.deadline = b.count > 0 ? b.expiry || '' : '';
         res.waste = Math.round(waste * 2) / 2; // 取到半罐
         res.finishDate = rate ? addDays(today, Math.ceil(cum / rate) - 1) : '';
       } else {
@@ -325,7 +364,7 @@ export function latestWeight(records) {
   return w.length ? w[w.length - 1].data.kg : 0;
 }
 
-export function buildReminders({ cat = {}, products, batches, records, today, settings = DEFAULTS }) {
+export function buildReminders({ cat = {}, products, batches, records, today, time = '', settings = DEFAULTS }) {
   const s = settings;
   const out = [];
   const push = (level, text, key, tab) => out.push({ level, text, key, tab });
@@ -385,6 +424,14 @@ export function buildReminders({ cat = {}, products, batches, records, today, se
     weightKg: latestWeight(records), neutered: !!cat.neutered,
   });
   const pname = Object.fromEntries(products.map((p) => [p.id, p.name]));
+  // 開封的罐頭：今天到期或已經超過才提醒
+  for (const b of batches) {
+    if (!b.half || !pname[b.productId]) continue;
+    const o = openCanStatus(b, s, { date: today, time });
+    const what = `${pname[b.productId]}開封的${unitsText(openUnits(b))}`;
+    if (o.level === 'expired') push('danger', `${what}${o.text}，建議丟掉`, 'open-' + b.id, 'stock');
+    else if (o.level === 'today') push('warn', `${what}，${o.text}`, 'open-' + b.id, 'stock');
+  }
   for (const r of proj) {
     const n = pname[r.productId] || '';
     if (r.status === 'expired') push('danger', `${n}有一批已經過期`, 'batch-' + r.batchId, 'stock');
@@ -397,8 +444,10 @@ export function buildReminders({ cat = {}, products, batches, records, today, se
 
 export function fmtQty(q, kind) {
   if (kind === 'can') {
-    if (q === 0.5) return '半罐';
-    return Number.isInteger(q) ? `${q} 罐` : `${Math.floor(q)} 罐半`;
+    const u = Math.round(q * CAN_UNITS), n = Math.floor(u / CAN_UNITS), r = u % CAN_UNITS;
+    if (!r) return `${n} 罐`;
+    if (!n) return unitsText(r);
+    return r === 6 ? `${n} 罐半` : `${n} 罐 ＋ ${unitsText(r)}`;
   }
   return `${Math.round(q)} 公克`;
 }

@@ -93,6 +93,7 @@ const TYPES = {
   prevent: { label: '疫苗', icon: 'syringe' },
   vet: { label: '看診用藥', icon: 'steth' },
   symptom: { label: '症狀備註', icon: 'note' },
+  can: { label: '開罐與丟棄', icon: 'can' },
   chore: { label: '家務', icon: 'broom' },
 };
 const SYMPTOM_TAGS = ['嘔吐', '吐毛球', '食慾差', '精神差', '腹瀉', '便秘', '打噴嚏', '咳嗽', '眼睛分泌物', '搔癢', '其他'];
@@ -126,9 +127,16 @@ function relDays(s) {
   return `${-d} 天前`;
 }
 
-function toast(msg, ms = 2400) {
+function toast(msg, ms = 2400, action = null) {
   const t = $('#toast');
   t.textContent = msg;
+  if (action) {
+    const b = document.createElement('button');
+    b.className = 'toast-act';
+    b.textContent = action.label;
+    b.onclick = () => { t.classList.add('hidden'); action.fn(); };
+    t.append(b);
+  }
   t.classList.remove('hidden');
   clearTimeout(toast._t);
   toast._t = setTimeout(() => t.classList.add('hidden'), ms);
@@ -406,6 +414,9 @@ function handleAct(el) {
     addAI: openAIAdd,
     addManual: () => openProductForm({}),
     product: () => openProductForm(S.products.find((p) => p.id === id)),
+    openCan: () => openCanNow(S.batches.find((b) => b.id === id)),
+    eatRest: () => eatRest(S.batches.find((b) => b.id === id)),
+    tossCan: () => tossCan(S.batches.find((b) => b.id === id)),
     addBatch: () => openBatchAdd(S.products.find((p) => p.id === id)),
     batch: () => openBatchEdit(S.batches.find((b) => b.id === id)),
     toggleEmpty: () => { S.showEmptyProducts = !S.showEmptyProducts; render(); },
@@ -516,7 +527,7 @@ function renderOnboarding() {
       </div>
       ${list.length ? `<div class="card" style="padding:4px 14px">${list.map((p) => {
         const bs = S.batches.filter((b) => b.productId === p.id);
-        const qty = p.kind === 'can' ? L.fmtQty(bs.reduce((a, b) => a + L.canQtyHalves(b), 0) / 2, 'can') : `${bs.length} 包`;
+        const qty = p.kind === 'can' ? L.fmtQty(bs.reduce((a, b) => a + L.canUnits(b), 0) / L.CAN_UNITS, 'can') : `${bs.length} 包`;
         return `<div class="item" data-act="product" data-id="${p.id}"><div class="ic">${ICON(p.kind === 'can' ? 'can' : 'bag')}</div><div class="tx"><b>${esc(p.name)}</b><div class="small muted">${p.kind === 'can' ? '罐頭' : '飼料'} · ${qty || '0'}</div></div></div>`;
       }).join('')}</div>` : '<div class="empty">還沒有加任何罐頭或飼料</div>'}`;
   }
@@ -624,7 +635,7 @@ function todayState() {
   const waterToday = L.sortedByTime(chores.filter((r) => r.data.task === 'water' && r.date === t)).pop();
   const lastWater = L.sortedByTime(chores.filter((r) => r.data.task === 'water' && r.data.changed)).pop();
   const lastFilter = L.sortedByTime(chores.filter((r) => r.data.task === 'filter')).pop();
-  const reminders = L.buildReminders({ cat: S.cat, products: S.products, batches: S.batches, records: S.records, today: t, settings: cfg() });
+  const reminders = L.buildReminders({ cat: S.cat, products: S.products, batches: S.batches, records: S.records, today: t, time: nowTime(), settings: cfg() });
   const count = (litterToday ? 0 : 1) + (waterToday ? 0 : 1) + reminders.length;
   return { t, litterToday, waterToday, lastWater, lastFilter, reminders, count };
 }
@@ -692,6 +703,7 @@ function renderHome() {
   <div class="today-wrap">
     <button class="today-btn" data-act="today">紀錄今天 ${ICON('note')}${count ? `<span class="badge-dot">${count}</span>` : ''}</button>
   </div>
+  ${openCansHTML()}
 
   <div class="card">
     <div class="trend-head">
@@ -706,6 +718,22 @@ function renderHome() {
   <div class="quick">
     ${['food', 'weight', 'water', 'litter', 'treat', 'prevent', 'vet', 'symptom'].map((k) => `<button data-act="quick" data-id="${k}">${ICON(TYPES[k].icon)}${TYPES[k].label}</button>`).join('')}
   </div>`;
+}
+
+// 首頁：開封的罐頭（最急的排前面）
+const OPEN_BADGE = { expired: 'danger', today: 'warn', soon: 'info', ok: '' };
+function openCansHTML() {
+  const now = { date: L.todayStr(), time: nowTime() };
+  const list = S.batches.filter((b) => b.half).map((b) => ({ b, p: S.products.find((x) => x.id === b.productId), o: L.openCanStatus(b, cfg(), now) }))
+    .filter((x) => x.p).sort((x, y) => (x.o.date || '9999').localeCompare(y.o.date || '9999') || x.o.time.localeCompare(y.o.time));
+  return list.map(({ b, p, o }) => `<div class="card open-can">
+    <div class="open-can-head"><span class="ic">${ICON('can')}</span><div class="grow"><b>${esc(p.name)}</b>
+      <div class="small">剩${esc(L.unitsText(L.openUnits(b)))} · <span class="lv-${o.level}">${esc(o.text)}</span></div></div></div>
+    ${openCanButtons(b, o)}</div>`).join('');
+}
+function openCanButtons(b, o) {
+  const late = o.level === 'expired';
+  return `<div class="can-acts"><button class="btn ${late ? '' : 'primary'}" data-act="eatRest" data-id="${b.id}">吃掉</button><button class="btn ${late ? 'danger' : ''}" data-act="tossCan" data-id="${b.id}">丟掉</button></div>`;
 }
 
 function todayHTML() {
@@ -815,8 +843,7 @@ function openFilterForm() {
 function productLabel(p) {
   const bs = S.batches.filter((b) => b.productId === p.id);
   if (p.kind === 'can') {
-    const h = bs.reduce((a, b) => a + L.canQtyHalves(b), 0);
-    return `${p.name}（剩 ${L.fmtQty(h / 2, 'can') || '0 罐'}）`;
+    return `${p.name}（剩 ${L.fmtQty(bs.reduce((a, b) => a + L.canUnits(b), 0) / L.CAN_UNITS, 'can')}）`;
   }
   const g = bs.reduce((a, b) => a + (b.grams || 0), 0);
   return `${p.name}（剩 ${Math.round(g)} 公克）`;
@@ -870,12 +897,25 @@ function openRecordForm(type, rec = null) {
     body = `
       <div class="field">${seg('kind', [['can', '罐頭'], ['dry', '飼料']], kind)}</div>
       <div class="field"><label>吃哪一種</label><select id="prod"></select><div class="hint" id="prodHint"></div></div>
-      <div class="field" id="canAmt">${seg('amt', [['whole', '整罐'], ['half', '半罐']], d.amount || 'whole')}</div>
+      <div id="canAmt"><div class="field"><div class="lbl">份量</div><div id="amtBox"></div><div class="hint" id="canHint"></div></div>
+        <div class="field"><div class="lbl">吃完了嗎</div>${seg('ate', Object.entries(L.ATE).map(([k, v]) => [k, v.label]), 'all')}<div class="hint" id="ateHint"></div></div></div>
       <div class="field hidden" id="dryAmt"><label>吃了多少</label><div class="unit-in"><input type="number" inputmode="decimal" id="grams" placeholder="可以不填"><span class="u">公克</span></div></div>
       <div class="hint" id="kcalHint" style="margin:-6px 0 12px"></div>
       ${dateTime}${note}`;
-    let getAmt;
+    let amt = 'whole', getAte;
+    const prodNow = (el) => S.products.find((x) => x.id === $('#prod', el).value);
+    const canBatches = (p) => (p ? L.orderBatches(S.batches.filter((b) => b.productId === p.id), 'can') : []);
+    const openNow = (el) => canBatches(prodNow(el)).find((b) => b.half);
+    const unitsNow = (el) => (amt === 'rest' ? L.openUnits(openNow(el) || {}) : 0) || L.amountUnits(amt);
     mount = (el) => {
+      // 份量選項：有開封的罐頭時多一個「剩下的」，預設和上次同一款一樣
+      const drawAmt = () => {
+        const p = prodNow(el), open = openNow(el);
+        const lastAmt = p && L.sortedByTime(S.records.filter((x) => x.type === 'food' && x.data.productId === p.id)).pop()?.data.amount;
+        amt = L.CAN_AMOUNTS[lastAmt] ? lastAmt : open ? 'rest' : 'whole';
+        $('#amtBox', el).innerHTML = seg('amt', [...(open ? [['rest', '剩下的']] : []), ['whole', '整罐'], ['half', '半罐'], ['third', '1/3'], ['quarter', '1/4']], amt);
+        bindSeg(el, 'amt', (v) => { amt = v; upd(); });
+      };
       const fill = () => {
         const list = S.products.filter((p) => p.kind === kind).sort((a, b) => a.name.localeCompare(b.name, 'zh-Hant'));
         const lastSame = L.sortedByTime(S.records.filter((x) => x.type === 'food' && x.data.kind === kind && x.data.productId)).pop();
@@ -889,25 +929,33 @@ function openRecordForm(type, rec = null) {
           const g = lastSame?.data.grams;
           $('#grams', el).value = g ? g : '';
         }
+        drawAmt();
         upd();
       };
       const upd = () => {
         const p = S.products.find((x) => x.id === $('#prod', el).value);
         let k = 0;
-        if (p && kind === 'can') k = (p.kcal || L.DEFAULTS.canKcalEst) * (getAmt() === 'half' ? 0.5 : 1);
+        if (p && kind === 'can') k = (p.kcal || L.DEFAULTS.canKcalEst) * (unitsNow(el) / L.CAN_UNITS) * L.ATE[getAte()].k;
         if (p && kind === 'dry') k = ((p.kcal || L.DEFAULTS.dryKcalEst) * (num($('#grams', el).value) || 0)) / 100;
+        if (kind === 'can') {
+          const open = openNow(el), has = canBatches(p).length;
+          $('#canHint', el).textContent = open
+            ? `會先吃開封的${L.unitsText(L.openUnits(open))}（${L.openCanStatus(open, cfg(), { date: L.todayStr(), time: nowTime() }).text}）${unitsNow(el) > L.openUnits(open) ? '，不夠的再開新罐' : ''}`
+            : has ? '會開一罐新的，剩下的會記成開封的罐頭' : '';
+          $('#ateHint', el).textContent = { some: '熱量先估一半，碗裡剩的當作丟掉。要收回冰箱的話，份量請選實際倒出來的量。', little: '不計熱量，碗裡剩的當作丟掉。' }[getAte()] || '';
+        }
         $('#kcalHint', el).textContent = k ? `約 ${Math.round(k)} 大卡${p.kcalEst ? '（熱量是估算值）' : ''}` : '';
       };
       bindSeg(el, 'kind', (v) => { kind = v; fill(); });
-      getAmt = bindSeg(el, 'amt', upd);
-      $('#prod', el).onchange = upd;
+      getAte = bindSeg(el, 'ate', upd);
+      $('#prod', el).onchange = () => { drawAmt(); upd(); };
       $('#grams', el).oninput = upd;
       fill();
     };
     collect = (el) => {
       const productId = $('#prod', el).value;
       const out = { kind, productId };
-      if (kind === 'can') out.amount = getAmt();
+      if (kind === 'can') { out.amount = amt; out.units = unitsNow(el); out.ate = getAte(); }
       else { const g = num($('#grams', el).value); out.grams = g && g > 0 ? g : 0; }
       if (productId && kind === 'dry' && !out.grams) { toast('請輸入吃了幾公克，才能扣庫存'); return null; }
       return out;
@@ -1022,17 +1070,19 @@ function openRecordForm(type, rec = null) {
 }
 
 /** 飲食：算熱量、扣庫存 */
-function applyFood(doc) {
+function applyFood(doc, only = null) {
   const d = doc.data;
   const p = S.products.find((x) => x.id === d.productId);
   if (!p) { d.productId = ''; return; }
   d.name = p.name;
   d.kcalEst = !!p.kcalEst;
-  const bs = S.batches.filter((b) => b.productId === p.id);
+  const bs = only || S.batches.filter((b) => b.productId === p.id);
   let res;
   if (p.kind === 'can') {
-    d.kcal = Math.round((p.kcal || L.DEFAULTS.canKcalEst) * (d.amount === 'half' ? 0.5 : 1));
-    res = L.deductCan(bs, d.amount, doc.date);
+    d.kcal = Math.round((p.kcal || L.DEFAULTS.canKcalEst) * (L.foodUnits(d) / L.CAN_UNITS) * (L.ATE[d.ate] || L.ATE.all).k);
+    if (d.ate === 'some') d.kcalEst = true;
+    res = L.deductCan(bs, L.foodUnits(d), doc.date, doc.time);
+    d.opened = res.opened;
   } else {
     d.kcal = Math.round(((p.kcal || L.DEFAULTS.dryKcalEst) * d.grams) / 100);
     res = L.deductDry(bs, d.grams, doc.date);
@@ -1042,18 +1092,62 @@ function applyFood(doc) {
   if (res.short > 0) setTimeout(() => toast(`${p.name}的庫存不夠，已經扣到 0，記得補登批次`, 4000), 300);
 }
 
-async function deleteRecord(rec) {
-  if (!(await confirmDialog('確定要刪除這筆紀錄嗎？', { ok: '刪除', danger: true }))) return;
-  if (rec.type === 'food' && rec.data.deductions?.length) {
+// ---- 開封的罐頭：開罐、吃掉、丟掉（都可以復原）----
+function saveCanRecord(rec, msg) {
+  const { id, ...data } = rec;
+  put('records', id, data);
+  toast(msg, 6000, { label: '復原', fn: () => { removeRecord(rec); toast('已復原'); } });
+}
+const canRec = (type, data) => ({ id: newId(), type, date: L.todayStr(), time: nowTime(), ts: Date.now(), data, photos: [] });
+
+function openCanNow(b) {
+  const p = b && S.products.find((x) => x.id === b.productId);
+  if (!p) return;
+  const rec = canRec('can', { action: 'open', productId: p.id, name: p.name, batchId: b.id });
+  const pt = L.openCan(b, rec.date, rec.time);
+  if (!pt) return;
+  patch('batches', b.id, pt);
+  saveCanRecord(rec, '已記錄開罐');
+}
+function eatRest(b) {
+  const p = b && S.products.find((x) => x.id === b.productId);
+  if (!p || !b.half) return;
+  const rec = canRec('food', { kind: 'can', productId: p.id, amount: 'rest', units: L.openUnits(b), ate: 'all', note: '' });
+  applyFood(rec, [b]);
+  saveCanRecord(rec, `已記錄吃了${L.unitsText(rec.data.units)}`);
+}
+function tossCan(b) {
+  const p = b && S.products.find((x) => x.id === b.productId);
+  if (!p || !b.half) return;
+  const units = L.openUnits(b);
+  const res = L.deductCan([b], units, L.todayStr(), nowTime());
+  patch('batches', b.id, res.patches[b.id]);
+  saveCanRecord(canRec('can', { action: 'toss', productId: p.id, name: p.name, units, deductions: res.deductions }), `已記錄丟掉${L.unitsText(units)}`);
+}
+
+/** 刪掉紀錄，並把它動過的庫存還原 */
+function removeRecord(rec) {
+  const d = rec.data;
+  if (d.deductions?.length) {
     const byId = Object.fromEntries(S.batches.map((b) => [b.id, b]));
-    const pts = L.restoreDeductions(byId, rec.data.deductions, rec.date);
+    const pts = L.restoreDeductions(byId, d.deductions, rec.date, rec.time);
     for (const [bid, pt] of Object.entries(pts)) patch('batches', bid, pt);
   }
+  if (rec.type === 'can' && d.action === 'open') {
+    const b = S.batches.find((x) => x.id === d.batchId);
+    const pt = b && L.undoOpenCan(b);
+    if (pt) patch('batches', b.id, pt);
+  }
   for (const pid of rec.photos || []) del('photos', pid);
-  if (rec.type === 'chore' && rec.data.linkedId) del('records', rec.data.linkedId);
+  if (rec.type === 'chore' && d.linkedId) del('records', d.linkedId);
   del('records', rec.id);
+}
+
+async function deleteRecord(rec) {
+  if (!(await confirmDialog('確定要刪除這筆紀錄嗎？', { ok: '刪除', danger: true }))) return;
+  removeRecord(rec);
   closeSheet();
-  toast('已刪除' + (rec.type === 'food' && rec.data.deductions?.length ? '，庫存已加回去' : ''));
+  toast('已刪除' + (rec.data.deductions?.length ? '，庫存已加回去' : ''));
 }
 
 // ====================================================================
@@ -1064,9 +1158,10 @@ function recordSummary(r) {
   switch (r.type) {
     case 'weight': return `${d.kg} 公斤${d.bcs ? ` · 體態 ${d.bcs}/9` : ''}`;
     case 'food': {
-      const amt = d.kind === 'can' ? (d.amount === 'half' ? '半罐' : '整罐') : d.grams ? `${d.grams} 公克` : '';
-      return [d.name || (d.kind === 'can' ? '罐頭' : '飼料'), amt, d.kcal ? `${d.kcal} 大卡${d.kcalEst ? '（估）' : ''}` : ''].filter(Boolean).join(' · ');
+      const amt = d.kind === 'can' ? L.unitsText(L.foodUnits(d)) : d.grams ? `${d.grams} 公克` : '';
+      return [d.name || (d.kind === 'can' ? '罐頭' : '飼料'), amt, d.ate && d.ate !== 'all' ? L.ATE[d.ate]?.label : '', d.opened ? '開新罐' : '', d.kcal ? `${d.kcal} 大卡${d.kcalEst ? '（估）' : ''}` : ''].filter(Boolean).join(' · ');
     }
+    case 'can': return [d.action === 'open' ? '開罐' : '丟掉', d.name, d.units ? L.unitsText(d.units) : ''].filter(Boolean).join(' · ');
     case 'water': return d.ml ? `${d.ml} 毫升` : '喝水';
     case 'treat': return [d.name || '零食', d.grams ? `${d.grams} 公克` : ''].filter(Boolean).join(' · ');
     case 'litter': return [(d.parts || []).join('、') || '排泄', d.clump ? `尿塊${d.clump}` : '', d.stool ? `便便${d.stool}` : ''].filter(Boolean).join(' · ');
@@ -1111,14 +1206,15 @@ function renderLog() {
 function openRecordView(id) {
   const r = S.records.find((x) => x.id === id);
   if (!r) return;
-  if (r.type === 'food' || r.type === 'chore') {
+  if (r.type === 'food' || r.type === 'chore' || r.type === 'can') {
     // 飲食會動到庫存、家務很單純：只提供刪除
     const d = r.data || {};
     openSheet(TYPES[r.type].label, `
       <p><b>${esc(recordSummary(r))}</b></p>
       <p class="muted">${fmtDate(r.date)} ${esc(r.time || '')}</p>
       ${d.note ? `<p>${esc(d.note)}</p>` : ''}
-      ${r.type === 'food' ? '<p class="hint">飲食紀錄會連動庫存，要修改請刪除後重新記錄（刪除時庫存會自動加回去）。</p>' : ''}`, {
+      ${r.type === 'food' ? '<p class="hint">飲食紀錄會連動庫存，要修改請刪除後重新記錄（刪除時庫存會自動加回去）。</p>' : ''}
+      ${r.type === 'can' ? `<p class="hint">${d.action === 'open' ? '刪除時，如果這罐還沒吃過，會放回未開封的庫存。' : '刪除時，丟掉的份量會加回庫存。'}</p>` : ''}`, {
       foot: '<button class="btn danger" id="dDel">刪除</button>',
       onMount: (el) => { $('#dDel', el).onclick = () => deleteRecord(r); },
     });
@@ -1146,7 +1242,7 @@ function renderStock() {
     const bs = L.orderBatches(S.batches.filter((b) => b.productId === p.id), p.kind);
     const unit = p.kind === 'can' ? '大卡／罐' : '大卡／100 公克';
     let total;
-    if (p.kind === 'can') total = L.fmtQty(bs.reduce((a, b) => a + L.canQtyHalves(b), 0) / 2, 'can');
+    if (p.kind === 'can') total = L.fmtQty(bs.reduce((a, b) => a + L.canUnits(b), 0) / L.CAN_UNITS, 'can');
     else total = `${bs.length} 包 · 共 ${Math.round(bs.reduce((a, b) => a + b.grams, 0))} 公克`;
     return `<div class="card">
       <div class="prod-head" data-act="product" data-id="${p.id}">
@@ -1175,11 +1271,15 @@ function renderStock() {
 }
 
 function batchRow(p, b, pr, s) {
-  let left;
+  let left, acts = '', openLine = '';
   const parts = [];
   if (p.kind === 'can') {
-    left = `${b.count} 罐${b.half ? ' ＋ 開封的半罐' : ''}`;
-    if (b.half) parts.push(`半罐要在 ${fmtDate(L.canHalfDeadline(b, s), false)} 前吃完`);
+    left = b.count > 0 || !b.half ? `${b.count || 0} 罐未開` : '沒有未開的';
+    if (b.half) {
+      const o = L.openCanStatus(b, s, { date: L.todayStr(), time: nowTime() });
+      openLine = `<div class="open-line"><b>開封的${esc(L.unitsText(L.openUnits(b)))}</b><span class="lv-${o.level}">${esc(o.text)}</span></div>`;
+      acts = openCanButtons(b, o);
+    } else if (b.count > 0) acts = `<div class="can-acts"><button class="btn" data-act="openCan" data-id="${b.id}">開一罐</button></div>`;
   } else {
     left = `${Math.round(b.grams)} 公克${b.netWeight && b.grams < b.netWeight ? ` / ${b.netWeight}` : ''}`;
     if (b.openedAt) parts.push(`${fmtDate(b.openedAt, false)} 開封，${fmtDate(L.dryDeadline(b, s), false)} 前吃完`);
@@ -1195,7 +1295,7 @@ function batchRow(p, b, pr, s) {
   }
   return `<div class="batch" data-act="batch" data-id="${b.id}">
     <div class="row"><b>${left}</b>${badge}</div>
-    <div class="small muted">${parts.map(esc).join(' · ')}</div></div>`;
+    <div class="small muted">${parts.map(esc).join(' · ')}</div>${openLine}${acts}</div>`;
 }
 
 // ---- 拍照新增 ----
@@ -1415,8 +1515,12 @@ function openBatchEdit(b) {
       <div class="field"><label>還有幾罐（未開）</label><input type="number" inputmode="numeric" id="bCount" value="${b.count || 0}"></div>
       <div class="field"><label>到期日</label><input type="date" id="bExp" value="${esc(b.expiry || '')}"></div>
     </div>
-    <label class="checkline"><input type="checkbox" id="bHalf" ${b.half ? 'checked' : ''}> 有一個開封的半罐</label>
-    <div class="field" style="margin-top:10px"><label>半罐開封日（${s.canOpenDays} 天內吃完）</label><input type="date" id="bHalfAt" value="${esc(b.halfOpenedAt || '')}"></div>`
+    <div class="field"><label>開封的那罐還剩</label><select id="bOpenU"><option value="0">沒有開封的</option>${[...new Set([3, 4, 6, 8, 9, 12, L.openUnits(b)])].filter(Boolean).sort((x, y) => x - y).map((u) => `<option value="${u}" ${u === L.openUnits(b) ? 'selected' : ''}>${u === 12 ? '整罐（還沒吃）' : L.unitsText(u)}</option>`).join('')}</select></div>
+    <div class="two">
+      <div class="field"><label>開封日期</label><input type="date" id="bHalfAt" value="${esc(b.halfOpenedAt || '')}"></div>
+      <div class="field"><label>開封時間</label><input type="time" id="bHalfTm" value="${esc(b.halfOpenedTime || '')}"></div>
+    </div>
+    <div class="hint" style="margin-top:-8px">開封後 ${s.canOpenDays} 天內吃完；日期留空會用現在的時間。</div>`
     : `
     <div class="two">
       <div class="field"><label>剩下</label><div class="unit-in"><input type="number" inputmode="decimal" id="bGrams" value="${Math.round(b.grams || 0)}"><span class="u">公克</span></div></div>
@@ -1432,11 +1536,12 @@ function openBatchEdit(b) {
       };
       $('#bSave', el).onclick = () => {
         if (p.kind === 'can') {
-          const half = $('#bHalf', el).checked;
+          const openU = Number($('#bOpenU', el).value), half = openU > 0, at = $('#bHalfAt', el).value;
           patch('batches', b.id, {
             count: Math.max(0, Math.round(num(val(el, '#bCount')) || 0)),
             expiry: $('#bExp', el).value || '',
-            half, halfOpenedAt: half ? ($('#bHalfAt', el).value || L.todayStr()) : '',
+            half, openU, halfOpenedAt: half ? at || L.todayStr() : '',
+            halfOpenedTime: half ? (at ? $('#bHalfTm', el).value : nowTime()) : '',
           });
         } else {
           patch('batches', b.id, { grams: Math.max(0, num(val(el, '#bGrams')) || 0), expiry: $('#bExp', el).value || '', openedAt: $('#bOpen', el).value || '' });
@@ -1522,7 +1627,7 @@ function renderMore() {
   <div class="card" style="padding:4px 16px">
     <div class="menu-item" data-act="logout"><div class="ic">${ICON('logout')}</div><div class="grow"><b>登出</b><span class="small muted">${esc(S.user?.email || '')}</span></div></div>
   </div>
-  <p class="small muted" style="text-align:center">香香的健康手帳 v1.0</p>`;
+  <p class="small muted" style="text-align:center">香香的健康手帳 v1.9</p>`;
 }
 
 function openCatForm() {
